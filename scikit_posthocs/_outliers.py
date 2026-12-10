@@ -247,11 +247,15 @@ def outliers_gesd(
         maximum and minimum values are checked for potential outliers.
 
     hypo : bool = False
-        Specifies whether to return a bool value of a hypothesis test result.
-        Returns True when we can reject the null hypothesis. Otherwise, False.
-        Available options are:
-        1) True - return a hypothesis test result.
-        2) False - return a filtered array without an outlier (default).
+        Specifies the object to return. Available options are:
+
+        1) True - return a boolean mask aligned with the original input
+           ``x``; ``True`` marks the observations adjudicated as outliers.
+        2) False - return a filtered array with the outliers removed
+           (default). The returned array keeps the ascending sorted order.
+
+        Both modes are derived from the same round-by-round GESD
+        statistics and the same final outlier count.
 
     report : bool = False
         Specifies whether to print a summary table of the test.
@@ -262,8 +266,9 @@ def outliers_gesd(
     Returns
     -------
     np.ndarray
-        If hypo is True, returns a boolean array where True indicates an outlier.
-        If hypo is False, returns the filtered array with outliers removed.
+        If hypo is True, returns a boolean array of the same length as
+        ``x`` where True indicates an outlier in the original input order.
+        If hypo is False, returns the sorted array with outliers removed.
 
     Notes
     -----
@@ -303,14 +308,14 @@ def outliers_gesd(
               5          2.816        3.128
     """
     rs, ls = np.zeros(outliers, dtype=float), np.zeros(outliers, dtype=float)
+    # A private copy leaves the caller's array untouched. Every round records
+    # the selected observation by its position in this original input order,
+    # so the boolean mask and the filtered array refer to the same
+    # observations no matter how the input is ordered.
     data_proc = np.copy(x)
-    argsort_index = np.argsort(data_proc)
-    data = data_proc[argsort_index]
-    sorted_positions = np.empty(data_proc.size, dtype=np.intp)
-    sorted_positions[argsort_index] = np.arange(data_proc.size)
     n = data_proc.size
     active = np.ones(n, dtype=bool)
-    removed = np.empty(outliers, dtype=np.intp)
+    removed_index = np.empty(outliers, dtype=np.intp)
 
     # Lambda values (critical values): do not depend on the outliers.
     nol = np.arange(outliers)  # the number of outliers
@@ -327,10 +332,15 @@ def outliers_gesd(
         R = np.max(abs_d) / np.std(active_data, ddof=1)
         rs[i] = R
 
-        # Remove the observation that maximizes |xi − xmean|
+        # Remove the observation that maximizes |xi − xmean|. The index is
+        # kept in the original input coordinate system (not the sorted one).
         selected = active_indices[np.argmax(abs_d)]
-        removed[i] = sorted_positions[selected]
+        removed_index[i] = selected
         active[selected] = False
+
+    # Round-by-round significance; the report stars and the final cutoff both
+    # use this single comparison so the table and the returned result agree.
+    significant = rs > ls
 
     if report:
         report_str = [
@@ -352,20 +362,26 @@ def outliers_gesd(
                 "{: >11s}".format(str(i + 1))
                 + "{: >15s}".format(str(np.round(stat, 3)))
                 + "{: >13s}".format(str(np.round(crit_val, 3)))
-                + (" *" if stat > crit_val else "")
+                + (" *" if significant[i] else "")
             )
 
         print("\n".join(report_str))
 
-    # Remove masked values
-    # for which the test statistic is greater
-    # than the critical value and return the result
+    # GESD declares outliers through the last significant round: the number
+    # of observations to mark/remove is the 1-based index of that round. The
+    # same cutoff is shared by the mask and the filtered return modes.
+    significant_rounds = np.flatnonzero(significant)
+    n_outliers = int(significant_rounds[-1]) + 1 if significant_rounds.size else 0
+
+    outlier_mask = np.zeros(n, dtype=bool)
+    if n_outliers:
+        outlier_mask[removed_index[:n_outliers]] = True
+
     if hypo:
-        data = np.zeros(n, dtype=bool)
-        if any(rs > ls):
-            data[removed[: np.max(np.where(rs > ls)) + 1]] = True
-        return data
-    else:
-        if any(rs > ls):
-            return np.delete(data, removed[: np.max(np.where(rs > ls)) + 1])
-        return data
+        # Boolean mask aligned with the original input: True precisely at
+        # the observations adjudicated as outliers by the GESD rounds.
+        return outlier_mask
+
+    # Filtered array with outliers removed, keeping the established
+    # ascending sorted ordering of the returned data.
+    return np.sort(data_proc[~outlier_mask])
