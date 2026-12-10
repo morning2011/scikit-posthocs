@@ -7,6 +7,7 @@ from numpy.typing import ArrayLike
 import scipy.stats as ss
 from statsmodels.stats.multitest import multipletests
 from pandas import DataFrame, Series, MultiIndex
+import pandas as pd
 
 
 def __convert_to_df(
@@ -203,6 +204,251 @@ def __complete_block_matrix(
     if np.isnan(values).any():
         return None
     return values, groups
+
+
+def __durbin_validate_shape(n_blocks: int, n_treatments: int) -> None:
+    """Reject layouts that cannot support a block rank test."""
+    if n_blocks < 1:
+        raise ValueError("Durbin's test requires at least one block")
+    if n_treatments < 2:
+        raise ValueError("Durbin's test requires at least two treatments")
+
+
+def __durbin_design_counts(
+    x: DataFrame, group_col: str, block_id_col: str
+) -> tuple[int, int, int, int]:
+    """Count observed treatments/blocks and validate the BIBD structure.
+
+    A Durbin analysis is only meaningful for a balanced incomplete block
+    design: every block has the same size ``k``, every treatment occurs the
+    same number of times ``r``, no (block, treatment) pair is repeated and,
+    when blocks are incomplete (``k < t``), every pair of treatments shares
+    the same number ``lambda`` of blocks.
+    """
+    block_sizes = x.groupby(block_id_col, observed=True).size()
+    replications = x.groupby(group_col, observed=True).size()
+    b, t = len(block_sizes), len(replications)
+    __durbin_validate_shape(b, t)
+
+    if x.duplicated([block_id_col, group_col]).any():
+        raise ValueError(
+            "Durbin's test requires a balanced incomplete block design: "
+            "each treatment may appear at most once in a block "
+            "(duplicate block/treatment observations were found)"
+        )
+    if block_sizes.nunique() != 1 or replications.nunique() != 1:
+        raise ValueError(
+            "Durbin's test requires a balanced incomplete block design: "
+            "all blocks must have the same size and all treatments must have "
+            "the same replication"
+        )
+
+    k = int(block_sizes.iloc[0])
+    r = int(replications.iloc[0])
+    if k < 2:
+        raise ValueError(
+            "Durbin's test requires a balanced incomplete block design with "
+            "blocks containing at least two observations"
+        )
+
+    if k < t:
+        block_codes, _ = pd.factorize(x[block_id_col], sort=True)
+        group_codes, _ = pd.factorize(x[group_col], sort=True)
+        incidence = np.zeros((b, t), dtype=np.int64)
+        incidence[block_codes, group_codes] = 1
+        concurrence = incidence.T @ incidence
+        pairwise = concurrence[np.triu_indices(t, 1)]
+        if pairwise.size == 0 or not np.all(pairwise == pairwise[0]):
+            raise ValueError(
+                "Durbin's test requires a balanced incomplete block design: "
+                "every pair of treatments must occur together in the same "
+                "number of blocks"
+            )
+        lam = int(pairwise[0])
+        if b * k != t * r or r * (k - 1) != lam * (t - 1):
+            raise ValueError(
+                "Durbin's test requires a balanced incomplete block design "
+                "with consistent BIBD parameters (bk = tr and "
+                "r(k - 1) = lambda(t - 1))"
+            )
+
+    return t, b, r, k
+
+
+def __durbin_quantities(
+    t: int,
+    b: int,
+    r: int,
+    k: int,
+    rank_squares_sum: float,
+    rank_sums: np.ndarray,
+) -> dict:
+    """Durbin omnibus statistic and the Conover-Iman pairwise scale.
+
+    The formulas are the Durbin (1951) / Conover (1999) rank statistic as
+    implemented by NIST Dataplot and PMCMRplus ``durbinTest`` and
+    ``durbinAllPairsTest``:
+
+    ``A = sum of squared within-block ranks``
+    ``C = b k (k + 1)^2 / 4``
+    ``D = sum_j R_j^2 - r C``
+    ``T1 = (t - 1) / (A - C) * D``
+    ``df = b k - b - t + 1``
+    ``denom^2 = (A - C) * 2 r / df * (1 - T1 / (b (k - 1)))``
+
+    For a complete block design ``k = t`` and ``r = b``, which is the
+    Friedman/Durbin randomized complete block special case.
+    """
+    R = np.asarray(rank_sums, dtype=float)
+    A = float(rank_squares_sum)
+    if not (np.isfinite(A) and np.all(np.isfinite(R))):
+        raise ValueError("Durbin's test received non-finite rank values")
+
+    C = float(b * k * (k + 1) ** 2) / 4.0
+    a_minus_c = A - C
+    if not np.isfinite(a_minus_c) or a_minus_c <= 0.0:
+        raise ValueError(
+            "Durbin's test is undefined: within-block ranks carry no "
+            "variation (all observations are tied within every block)"
+        )
+
+    sum_r2 = float(np.sum(R**2.0))
+    d = sum_r2 - float(r) * C
+    roundoff = 1e-12 * max(1.0, abs(sum_r2), abs(float(r) * C))
+    if d < 0.0 and d > -roundoff:
+        d = 0.0
+    if d < 0.0:
+        raise ValueError(
+            "Durbin's test could not be computed: the rank-sum deviation is "
+            "negative for the supplied design"
+        )
+
+    stat = (t - 1.0) / a_minus_c * d
+    if not np.isfinite(stat) or stat < 0.0:
+        raise ValueError("Durbin's test produced an invalid statistic")
+
+    df_pair = int(b * k - b - t + 1)
+    if df_pair < 1:
+        raise ValueError(
+            "Durbin's test requires at least two blocks and sufficient "
+            "observations for the pairwise reference distribution"
+        )
+
+    feasible_limit = float(b) * (k - 1)
+    residual = 1.0 - stat / feasible_limit
+    if residual < 0.0:
+        if residual < -1e-12 * max(1.0, abs(stat) / feasible_limit):
+            raise ValueError(
+                "Durbin's statistic lies outside the feasible range for the "
+                "supplied block design"
+            )
+        residual = 0.0
+
+    denom_sq = a_minus_c * 2.0 * float(r) / float(df_pair) * residual
+    if not np.isfinite(denom_sq) or denom_sq < 0.0:
+        raise ValueError(
+            "Durbin's pairwise comparison scale is not defined for the "
+            "supplied design"
+        )
+    denom = float(np.sqrt(denom_sq))
+
+    p_value = float(ss.chi2.sf(stat, t - 1))
+    if not np.isfinite(p_value) or not 0.0 <= p_value <= 1.0:
+        raise ValueError("Durbin's test produced an invalid significance probability")
+
+    return {
+        "stat": float(stat),
+        "p_value": p_value,
+        "df_omnibus": int(t - 1),
+        "df_pair": df_pair,
+        "denom": denom,
+        "rank_sums": R,
+    }
+
+
+def __durbin_fit_tidy(
+    x: DataFrame, y_col: str, group_col: str, block_id_col: str
+) -> dict:
+    """Validate a tidy (long) block design and compute Durbin quantities."""
+    work = x.copy()
+    work[y_col] = pd.to_numeric(work[y_col], errors="coerce")
+    work = work.dropna(subset=[y_col, group_col, block_id_col])
+
+    labels = list(pd.unique(work[group_col]))
+    t, b, r, k = __durbin_design_counts(work, group_col, block_id_col)
+
+    work["_durbin_rank"] = work.groupby(block_id_col, observed=True)[y_col].rank(
+        method="average"
+    )
+    rank_sum_series = work.groupby(group_col, observed=True)["_durbin_rank"].sum()
+    rank_sums = rank_sum_series.reindex(labels).to_numpy(dtype=float)
+    if not np.all(np.isfinite(rank_sums)):
+        raise ValueError("Durbin's test could not compute rank sums for every treatment")
+
+    core = __durbin_quantities(
+        t,
+        b,
+        r,
+        k,
+        float(work["_durbin_rank"].pow(2.0).sum()),
+        rank_sums,
+    )
+    core["labels"] = labels
+    return core
+
+
+def __durbin_fit_matrix(values: np.ndarray, labels: ArrayLike) -> dict:
+    """Compute Durbin quantities for a complete block matrix (rows=blocks).
+
+    A dense matrix without missing cells is a complete block design, i.e.
+    ``k = t`` and ``r = b``; the general BIBD formula then reduces to the
+    classical Durbin/Friedman statistic.
+    """
+    matrix = np.asarray(values)
+    if matrix.ndim != 2:
+        raise ValueError("Durbin's test requires a two-dimensional block-by-treatment matrix")
+    b, t = matrix.shape
+    __durbin_validate_shape(b, t)
+
+    ranks = ss.rankdata(matrix, axis=1, method="average")
+    rank_sums = ranks.sum(axis=0)
+    core = __durbin_quantities(
+        t, b, r=b, k=t, rank_squares_sum=float(np.sum(ranks**2.0)), rank_sums=rank_sums
+    )
+    core["labels"] = list(labels)
+    return core
+
+
+def __durbin_pairwise_matrix(core: dict, p_adjust: Optional[str] = None) -> DataFrame:
+    """Build the symmetric Durbin/Conover pairwise p-value matrix."""
+    labels = core["labels"]
+    t = len(labels)
+    rank_sums = core["rank_sums"]
+    denom = core["denom"]
+    df_pair = core["df_pair"]
+
+    vs = np.ones((t, t), dtype=float)
+    tri_upper = np.triu_indices(t, 1)
+    tri_lower = np.tril_indices(t, -1)
+
+    differences = np.abs(rank_sums[tri_upper[0]] - rank_sums[tri_upper[1]])
+    if denom > 0.0:
+        t_values = differences / denom
+    else:
+        t_values = np.where(differences > 0.0, np.inf, 0.0)
+
+    p_upper = 2.0 * ss.t.sf(np.abs(t_values), df=df_pair)
+    p_upper = np.where(differences == 0.0, 1.0, p_upper)
+    p_upper = np.clip(p_upper, 0.0, 1.0)
+
+    if p_adjust:
+        p_upper = multipletests(p_upper, method=p_adjust)[1]
+        p_upper = np.clip(np.asarray(p_upper, dtype=float), 0.0, 1.0)
+
+    vs[tri_upper] = p_upper
+    vs[tri_lower] = vs.T[tri_lower]
+    np.fill_diagonal(vs, 1.0)
+    return DataFrame(vs, index=labels, columns=labels)
 
 
 def posthoc_conover(
@@ -1289,6 +1535,16 @@ def posthoc_durbin(
     result : pandas.DataFrame
         P values.
 
+    If `block_id_col` is omitted for melted data, it defaults to
+    `block_col`, since block labels are normally unique identifiers.
+
+    Rows with missing measurements, treatment labels, or block identifiers are
+    excluded before ranking and counting. The retained design must be a valid
+    balanced incomplete block design (equal block sizes, equal treatment
+    replication, constant pairwise concurrence); designs that cannot support
+    the Durbin/Conover procedure raise ``ValueError`` instead of returning
+    meaningless p-values.
+
     References
     ----------
     .. [1] W. J. Conover and R. L. Iman (1979), On multiple-comparisons procedures,
@@ -1301,72 +1557,20 @@ def posthoc_durbin(
     >>> x = np.array([[31,27,24],[31,28,31],[45,29,46],[21,18,48],[42,36,46],[32,17,40]])
     >>> sp.posthoc_durbin(x)
     """
+    if melted and block_id_col is None:
+        block_id_col = block_col
+
     matrix = __complete_block_matrix(a, melted, sort)
     if matrix is not None:
         values, groups = matrix
-        b, t = values.shape
-        ranks = ss.rankdata(values, axis=1, method="average")
-        rank_sums = ranks.sum(axis=0)
-        A = np.sum(ranks**2.0)
-        C = b * t * (t + 1.0) ** 2.0 / 4.0
-        D = np.sum(rank_sums**2.0) - b * C
-        T1 = (t - 1.0) / (A - C) * D
-        df = b * t - b - t + 1.0
-        denom = np.sqrt((A - C) * 2.0 * b / df * (1.0 - T1 / (b * (t - 1.0))))
-        vs = np.zeros((t, t))
-        tri_upper = np.triu_indices(t, 1)
-        tri_lower = np.tril_indices(t, -1)
-        differences = np.abs(rank_sums[tri_upper[0]] - rank_sums[tri_upper[1]])
-        vs[tri_upper] = 2.0 * ss.t.sf(np.abs(differences / denom), df=df)
-        if p_adjust:
-            vs[tri_upper] = multipletests(vs[tri_upper], method=p_adjust)[1]
-        vs[tri_lower] = vs.T[tri_lower]
-        np.fill_diagonal(vs, 1)
-        return DataFrame(vs, index=groups, columns=groups)
+        core = __durbin_fit_matrix(values, groups)
+        return __durbin_pairwise_matrix(core, p_adjust)
 
     x, _y_col, _group_col, _block_col, _block_id_col = __convert_to_block_df(
         a, y_col, group_col, block_col, block_id_col, melted
     )
-
-    def compare_stats(i, j):
-        dif = np.abs(rj[groups[i]] - rj[groups[j]])
-        tval = dif / denom
-        pval = 2.0 * ss.t.sf(np.abs(tval), df=df)
-        return pval
-
-    x = x.sort_values(by=[_block_col, _group_col], ascending=True) if sort else x
-    x.dropna(inplace=True)
-
-    groups = x[_group_col].unique()
-    t = len(groups)
-    b = x[_block_id_col].unique().size
-    r = b
-    k = t
-    x["y_ranked"] = x.groupby(_block_id_col, observed=True)[_y_col].rank()
-    rj = x.groupby(_group_col, observed=True)["y_ranked"].sum()
-    A = (x["y_ranked"] ** 2).sum()
-    C = (b * k * (k + 1) ** 2) / 4.0
-    D = (rj.to_numpy() ** 2).sum() - r * C
-    T1 = (t - 1) / (A - C) * D
-    denom = np.sqrt(((A - C) * 2 * r) / (b * k - b - t + 1) * (1 - T1 / (b * (k - 1))))
-    df = b * k - b - t + 1
-
-    vs = np.zeros((t, t), dtype=float)
-    combs = it.combinations(range(t), 2)
-
-    tri_upper = np.triu_indices(vs.shape[0], 1)
-    tri_lower = np.tril_indices(vs.shape[0], -1)
-    vs[:, :] = 0
-
-    for i, j in combs:
-        vs[i, j] = compare_stats(i, j)
-
-    if p_adjust:
-        vs[tri_upper] = multipletests(vs[tri_upper], method=p_adjust)[1]
-
-    vs[tri_lower] = np.transpose(vs)[tri_lower]
-    np.fill_diagonal(vs, 1)
-    return DataFrame(vs, index=groups, columns=groups)
+    core = __durbin_fit_tidy(x, _y_col, _group_col, _block_id_col)
+    return __durbin_pairwise_matrix(core, p_adjust)
 
 
 def posthoc_anderson(

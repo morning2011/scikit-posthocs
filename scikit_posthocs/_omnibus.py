@@ -11,6 +11,8 @@ from scikit_posthocs._posthocs import (
     __complete_block_matrix,
     __convert_to_df,
     __convert_to_block_df,
+    __durbin_fit_matrix,
+    __durbin_fit_tidy,
 )
 
 
@@ -319,6 +321,16 @@ def test_durbin(
     tuple[float, float, int]
         P value, statistic, and number of degrees of freedom.
 
+    If ``block_id_col`` is omitted for melted data, it defaults to
+    ``block_col``, since block labels are normally unique identifiers.
+
+    Rows with missing measurements, treatment labels, or block identifiers are
+    excluded before ranking and counting. The retained design must be a valid
+    balanced incomplete block design (equal block sizes, equal treatment
+    replication, constant pairwise concurrence). Designs that cannot support
+    the Durbin test raise ``ValueError``; no numerical placeholder is returned
+    as a significance probability.
+
     References
     ----------
     .. [1] N. A. Heckert, J. J. Filliben. (2003) NIST Handbook 148: Dataplot Reference
@@ -332,48 +344,20 @@ def test_durbin(
     >>> x = np.array([[31,27,24],[31,28,31],[45,29,46],[21,18,48],[42,36,46],[32,17,40]])
     >>> sp.test_durbin(x)
     """
+    if melted and block_id_col is None:
+        block_id_col = block_col
+
     matrix = __complete_block_matrix(data, melted, sort)
     if matrix is not None:
-        values, _ = matrix
-        b, t = values.shape
-        ranks = ss.rankdata(values, axis=1, method="average")
-        rank_sums = ranks.sum(axis=0)
-        A = float(np.sum(ranks**2.0))
-        C = float(b * t * (t + 1.0) ** 2.0) / 4.0
-        D = float(np.sum(rank_sums**2.0)) - b * C
-        stat = (t - 1.0) / (A - C) * D
-        df = t - 1
-        return ss.chi2.sf(stat, df).item(), stat, df
+        values, groups = matrix
+        core = __durbin_fit_matrix(values, groups)
+        return core["p_value"], core["stat"], core["df_omnibus"]
 
     x, _y_col, _group_col, _block_col, _block_id_col = __convert_to_block_df(
         data, y_col, group_col, block_col, block_id_col, melted
     )
-
-    groups = x[_group_col].unique()
-    blocks = x[_block_id_col].unique()
-    if not sort:
-        x[_group_col] = Categorical(x[_group_col], categories=groups, ordered=True)
-        x[_block_col] = Categorical(x[_block_col], categories=blocks, ordered=True)
-    x.sort_values(by=[_block_col, _group_col], ascending=True, inplace=True)
-    x.dropna(inplace=True)
-
-    t = len(groups)
-    b = len(blocks)
-    r = float(b)
-    k = float(t)
-
-    x["y_ranks"] = x.groupby(_block_id_col, observed=True)[_y_col].rank()
-    rs = x.groupby(_group_col, observed=True)["y_ranks"].sum().to_numpy()
-
-    A = float(np.sum(x["y_ranks"] ** 2.0))
-    C = float(b * k * (k + 1) ** 2.0) / 4.0
-    D = float(np.sum(rs**2.0)) - r * C
-    T1 = (t - 1.0) / (A - C) * D
-    stat = T1
-    df = t - 1
-    pval = ss.chi2.sf(stat, df).item()
-
-    return pval, stat, df
+    core = __durbin_fit_tidy(x, _y_col, _group_col, _block_id_col)
+    return core["p_value"], core["stat"], core["df_omnibus"]
 
 
 def test_jonckheere(
