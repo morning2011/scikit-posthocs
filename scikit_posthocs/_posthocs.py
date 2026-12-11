@@ -2374,8 +2374,15 @@ def posthoc_tamhane(
 
     Notes
     -----
-    The p values are computed from the t-distribution and adjusted according to
-    Dunn-Sidak.
+    The p values are computed from the t-distribution and adjusted with the
+    Dunn-Sidak single-step correction over the whole family of pairwise
+    comparisons, i.e. ``1 - (1 - p) ** m`` with ``m = k * (k - 1) / 2`` the
+    number of pairs among the ``k`` compared groups. The correction is
+    evaluated through ``-expm1(m * log1p(-p))`` so that very small adjusted
+    probabilities remain representable instead of underflowing to zero.
+    Groups with zero within-group variance (including groups consisting of a
+    single observation) are handled explicitly: equal means of two such
+    groups yield a p value of one, different means yield zero.
 
     References
     ----------
@@ -2395,12 +2402,17 @@ def posthoc_tamhane(
     x = x.sort_values(by=[_group_col], ascending=True) if sort else x
 
     groups = x[_group_col].unique()
+    k = groups.size
+    # Number of hypotheses in the actual family: every unordered pair.
+    m = k * (k - 1) // 2
     x_grouped = x.groupby(_group_col, observed=True)[_val_col]
     ni = x_grouped.count()
     xi = x_grouped.mean()
-    si = x_grouped.var()
+    # A group of size one has an undefined sample variance; treat its
+    # variance as zero so its standard error is zero rather than NaN.
+    si = x_grouped.var().fillna(0.0)
 
-    vs = np.zeros((groups.size, groups.size), dtype=float)
+    vs = np.zeros((k, k), dtype=float)
     tri_upper = np.triu_indices(vs.shape[0], 1)
     tri_lower = np.tril_indices(vs.shape[0], -1)
     vs[:, :] = 0
@@ -2411,15 +2423,42 @@ def posthoc_tamhane(
     i, j = tri_upper
     scaled_variances = variances / counts
     A = scaled_variances[i] + scaled_variances[j]
-    t_values = (means[i] - means[j]) / np.sqrt(A)
-    if welch:
-        df = A**2.0 / (
-            variances[i] ** 2.0 / (counts[i] ** 2.0 * (counts[i] - 1.0))
-            + variances[j] ** 2.0 / (counts[j] ** 2.0 * (counts[j] - 1.0))
+    zero_error = A <= 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_values = (means[i] - means[j]) / np.sqrt(
+            np.where(zero_error, 1.0, A)
         )
+    if welch:
+        # Welch-Satterthwaite df; skip pairs without any sampling error.
+        terms = np.zeros_like(A)
+        nonzero_i = variances[i] > 0.0
+        nonzero_j = variances[j] > 0.0
+        terms[nonzero_i] = (
+            variances[i][nonzero_i] ** 2.0
+            / (
+                counts[i][nonzero_i] ** 2.0
+                * (counts[i][nonzero_i] - 1.0)
+            )
+        )
+        terms[nonzero_j] += (
+            variances[j][nonzero_j] ** 2.0
+            / (
+                counts[j][nonzero_j] ** 2.0
+                * (counts[j][nonzero_j] - 1.0)
+            )
+        )
+        df = np.full_like(A, np.inf)
+        finite = ~zero_error
+        df[finite] = A[finite] ** 2.0 / terms[finite]
     else:
         count_ratio = counts[i] / counts[j]
-        error_ratio = scaled_variances[i] / scaled_variances[j]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            error_ratio = np.divide(
+                scaled_variances[i],
+                scaled_variances[j],
+                out=np.ones_like(A),
+                where=~zero_error,
+            )
         ok1 = (9.0 / 10.0 <= count_ratio) & (count_ratio <= 10.0 / 9.0)
         ok2 = (9.0 / 10.0 <= error_ratio) & (error_ratio <= 10.0 / 9.0)
         ok3 = (
@@ -2441,11 +2480,25 @@ def posthoc_tamhane(
                 stacklevel=2,
             )
         df = counts[i] + counts[j] - 2.0
-    vs[tri_upper] = 2.0 * ss.t.sf(np.abs(t_values), df=df)
 
-    vs[tri_upper] = 1.0 - (1.0 - vs[tri_upper]) ** groups.size
+    p_raw = np.empty_like(A)
+    # Pairs without any within-group sampling error are decided exactly:
+    # equal means cannot be distinguished, different means are certain.
+    p_raw[zero_error] = np.where(
+        means[i][zero_error] == means[j][zero_error], 1.0, 0.0
+    )
+    p_raw[~zero_error] = 2.0 * ss.t.sf(
+        np.abs(t_values[~zero_error]), df=df[~zero_error]
+    )
+
+    # Dunn-Sidak adjustment across the family of m pairwise comparisons.
+    # -expm1(m * log1p(-p)) is algebraically identical to 1 - (1 - p) ** m
+    # but keeps tiny non-zero probabilities representable.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        adjusted = -np.expm1(m * np.log1p(-p_raw))
+    adjusted = np.where(p_raw >= 1.0, 1.0, np.minimum(adjusted, 1.0))
+    vs[tri_upper] = adjusted
     vs[tri_lower] = np.transpose(vs)[tri_lower]
-    vs[vs > 1] = 1
 
     np.fill_diagonal(vs, 1)
     return DataFrame(vs, index=groups, columns=groups)

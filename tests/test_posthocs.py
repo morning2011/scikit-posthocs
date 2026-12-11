@@ -1,7 +1,9 @@
 import os
 import sys
 import unittest
+import warnings
 import matplotlib as mpl
+import scipy.stats as ss
 import scikit_posthocs._posthocs as sp
 import scikit_posthocs._omnibus as som
 import scikit_posthocs._outliers as so
@@ -1990,6 +1992,266 @@ class TestBugRegressions(unittest.TestCase):
             with self.subTest(call=call):
                 with self.assertRaisesRegex(ValueError, "two-sided.*greater.*less"):
                     call()
+
+    # --- Tamhane T2: family-wide Dunn-Sidak calibration (m = k(k-1)/2) ---
+    @staticmethod
+    def _sidak_decimal(raw_p, m):
+        """High precision 1 - (1 - p) ** m via decimal arithmetic."""
+        from decimal import Decimal, getcontext
+
+        getcontext().prec = 60
+        p = Decimal(repr(float(raw_p)))
+        return float(Decimal(1) - (Decimal(1) - p) ** int(m))
+
+    def _tamhane_raw_pvalues(self, df, k, welch):
+        samples = [
+            df.loc[df["g"] == g, "v"].to_numpy(dtype=float) for g in range(k)
+        ]
+        raw = {}
+        for a in range(k):
+            for b in range(a + 1, k):
+                x, y = samples[a], samples[b]
+                se2 = x.var(ddof=1) / x.size + y.var(ddof=1) / y.size
+                t_stat = abs(x.mean() - y.mean()) / np.sqrt(se2)
+                if welch:
+                    dfree = se2**2 / (
+                        x.var(ddof=1) ** 2 / (x.size**2 * (x.size - 1))
+                        + y.var(ddof=1) ** 2 / (y.size**2 * (y.size - 1))
+                    )
+                else:
+                    dfree = x.size + y.size - 2
+                raw[(a, b)] = 2.0 * ss.t.sf(t_stat, dfree)
+        return raw
+
+    def test_tamhane_sidak_uses_pairwise_family_size(self):
+        """Adjustment must use m = k(k-1)/2, not the group count k."""
+        rng = np.random.default_rng(2024)
+        for k in (4, 5, 6, 8):
+            m = k * (k - 1) // 2
+            frames = []
+            for g in range(k):
+                n = int(rng.integers(7, 14))
+                frames.append(
+                    DataFrame(
+                        {
+                            "g": [g] * n,
+                            "v": rng.normal(
+                                rng.uniform(-1, 1), rng.uniform(0.5, 5.0), n
+                            ),
+                        }
+                    )
+                )
+            df = pd.concat(frames, ignore_index=True)
+            for welch in (True, False):
+                with self.subTest(k=k, welch=welch):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        result = sp.posthoc_tamhane(
+                            df, val_col="v", group_col="g", welch=welch
+                        ).to_numpy()
+                    raw = self._tamhane_raw_pvalues(df, k, welch)
+                    for (a, b), p_raw in raw.items():
+                        expected = self._sidak_decimal(p_raw, m)
+                        self.assertLessEqual(
+                            abs(result[a, b] - expected), 1.0e-6
+                        )
+                        self.assertEqual(result[a, b], result[b, a])
+
+    def test_tamhane_family_grows_with_number_of_groups(self):
+        """The same pair must be corrected against the actual comparison family."""
+        rng = np.random.default_rng(11)
+        base = DataFrame(
+            {
+                "g": ["a"] * 8 + ["b"] * 8,
+                "v": list(rng.normal(0, 1, 8)) + list(rng.normal(1.6, 1, 8)),
+            }
+        )
+        extra = [
+            DataFrame({"g": [chr(99 + q)] * 8, "v": rng.normal(0, 1, 8)})
+            for q in range(4)
+        ]
+        p_three = sp.posthoc_tamhane(
+            pd.concat([base, extra[0]], ignore_index=True),
+            val_col="v",
+            group_col="g",
+        )
+        p_six = sp.posthoc_tamhane(
+            pd.concat([base] + extra, ignore_index=True), val_col="v", group_col="g"
+        )
+        raw = self._tamhane_raw_pvalues(
+            base.assign(g=base["g"].map({"a": 0, "b": 1})), 2, True
+        )[(0, 1)]
+        self.assertLessEqual(
+            abs(p_three.loc["a", "b"] - self._sidak_decimal(raw, 3)), 1.0e-12
+        )
+        self.assertLessEqual(
+            abs(p_six.loc["a", "b"] - self._sidak_decimal(raw, 15)), 1.0e-12
+        )
+        self.assertGreater(p_six.loc["a", "b"], p_three.loc["a", "b"])
+
+    def test_tamhane_keeps_tiny_adjusted_probabilities_representable(self):
+        """Stable -expm1(m log1p(-p)) must not underflow tiny p values to zero."""
+        m = 10
+        for raw_p in (1.0e-200, 1.0e-100, 1.0e-60, 1.0e-30, 1.0e-16):
+            adjusted = float(-np.expm1(m * np.log1p(-raw_p)))
+            self.assertGreater(adjusted, 0.0)
+            if raw_p <= 1.0e-12:
+                # m*p is exact to far beyond float64 resolution here
+                self.assertLess(abs(adjusted - m * raw_p) / (m * raw_p), 1.0e-5)
+            else:
+                self.assertLess(
+                    abs(adjusted - self._sidak_decimal(raw_p, m))
+                    / self._sidak_decimal(raw_p, m),
+                    1.0e-5,
+                )
+        # a near-degenerate real comparison stays strictly positive and finite
+        rng = np.random.default_rng(3)
+        df = DataFrame(
+            {
+                "g": ["x"] * 10 + ["y"] * 10,
+                "v": list(rng.normal(0, 1.0e-6, 10))
+                + list(rng.normal(50, 1.0e-6, 10)),
+            }
+        )
+        result = sp.posthoc_tamhane(df, val_col="v", group_col="g").to_numpy()
+        self.assertTrue(np.isfinite(result).all())
+        self.assertGreater(result[0, 1], 0.0)
+
+    def test_tamhane_zero_within_group_variance_returns_finite_results(self):
+        """Constant groups (and singletons) must yield explicit p values, not NaN."""
+        df = DataFrame(
+            {
+                "g": ["c1"] * 4 + ["c2"] * 4 + ["v1"] * 4 + ["s1"],
+                "v": [7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 1.0, 2.0, 3.0, 4.0, 7.0],
+            }
+        )
+        for welch in (True, False):
+            with self.subTest(welch=welch):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    warnings.simplefilter("ignore", UserWarning)
+                    result = sp.posthoc_tamhane(
+                        df, val_col="v", group_col="g", welch=welch
+                    )
+                arr = result.to_numpy()
+                self.assertTrue(np.isfinite(arr).all())
+                np.testing.assert_allclose(arr, arr.T)
+                np.testing.assert_allclose(np.diag(arr), 1.0)
+                self.assertEqual(result.loc["c1", "c2"], 1.0)
+                self.assertEqual(result.loc["c1", "s1"], 1.0)
+                self.assertTrue(0.0 <= result.loc["c1", "v1"] <= 1.0)
+
+        singletons = DataFrame({"g": ["p", "q", "r"], "v": [3.0, 3.0, 9.0]})
+        for welch in (True, False):
+            with self.subTest(singletons=True, welch=welch):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    result = sp.posthoc_tamhane(
+                        singletons, val_col="v", group_col="g", welch=welch
+                    )
+                self.assertEqual(result.loc["p", "q"], 1.0)
+                self.assertEqual(result.loc["p", "r"], 0.0)
+                self.assertEqual(result.loc["q", "r"], 0.0)
+
+    def test_tamhane_retains_both_degrees_of_freedom_conventions(self):
+        """Welch-Satterthwaite df and N-2 df must remain distinct options."""
+        rng = np.random.default_rng(5)
+        df = DataFrame(
+            {
+                "g": ["a"] * 10 + ["b"] * 12 + ["c"] * 8,
+                "v": list(rng.normal(0, 1, 10))
+                + list(rng.normal(1, 3, 12))
+                + list(rng.normal(2, 1.5, 8)),
+            }
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            welch_result = sp.posthoc_tamhane(
+                df, val_col="v", group_col="g", welch=True
+            )
+            t2_result = sp.posthoc_tamhane(
+                df, val_col="v", group_col="g", welch=False
+            )
+        self.assertFalse(np.allclose(welch_result, t2_result))
+        for result in (welch_result, t2_result):
+            np.testing.assert_allclose(result.to_numpy(), result.to_numpy().T)
+            np.testing.assert_allclose(np.diag(result), 1.0)
+
+    def test_tamhane_rename_and_reorder_only_moves_cells(self):
+        """Renaming groups or reordering rows must only relocate matrix cells."""
+        rng = np.random.default_rng(7)
+        data = DataFrame(
+            {
+                "g": ["z"] * 6 + ["a"] * 6 + ["m"] * 6,
+                "v": list(rng.normal(0, 1, 6))
+                + list(rng.normal(1, 2, 6))
+                + list(rng.normal(2, 3, 6)),
+            }
+        )
+        original = sp.posthoc_tamhane(data, val_col="v", group_col="g")
+        renamed = sp.posthoc_tamhane(
+            data.replace({"g": {"z": "zeta", "a": "alpha", "m": "mu"}}),
+            val_col="v",
+            group_col="g",
+        )
+        np.testing.assert_allclose(
+            original.to_numpy(), renamed.to_numpy(), rtol=1.0e-15
+        )
+
+        reordered = pd.concat(
+            [
+                data[data["g"] == "m"],
+                data[data["g"] == "z"],
+                data[data["g"] == "a"],
+            ],
+            ignore_index=True,
+        )
+        moved = sp.posthoc_tamhane(reordered, val_col="v", group_col="g")
+        self.assertEqual(list(moved.index), ["m", "z", "a"])
+        for g1 in ("z", "a", "m"):
+            for g2 in ("z", "a", "m"):
+                self.assertEqual(original.loc[g1, g2], moved.loc[g1, g2])
+
+    def test_tamhane_long_table_matches_grouped_array_inputs(self):
+        """Long DataFrame, list of groups and ndarray inputs must agree."""
+        rng = np.random.default_rng(9)
+        groups_list = [
+            rng.normal(0, 1, 7),
+            rng.normal(1, 2, 9),
+            rng.normal(2, 1.5, 8),
+            rng.normal(0.5, 3, 6),
+        ]
+        long_df = DataFrame(
+            {
+                "g": np.repeat(np.arange(4), [len(x) for x in groups_list]),
+                "v": np.concatenate(groups_list),
+            }
+        )
+        wide = np.column_stack(
+            (
+                np.concatenate(groups_list),
+                np.repeat(np.arange(4), [len(x) for x in groups_list]),
+            )
+        )
+        for welch in (True, False):
+            with self.subTest(welch=welch):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    long_result = sp.posthoc_tamhane(
+                        long_df, val_col="v", group_col="g", welch=welch
+                    )
+                    list_result = sp.posthoc_tamhane(
+                        [list(x) for x in groups_list], welch=welch
+                    )
+                    array_result = sp.posthoc_tamhane(wide, welch=welch)
+                np.testing.assert_allclose(
+                    long_result.to_numpy(), list_result.to_numpy(),
+                    rtol=1.0e-14, atol=1.0e-15,
+                )
+                np.testing.assert_allclose(
+                    long_result.to_numpy(), array_result.to_numpy(),
+                    rtol=1.0e-14, atol=1.0e-15,
+                )
 
 
 if __name__ == "__main__":
